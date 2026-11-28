@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+*.jks
+*.keystore
+*.p12
+signing.env
+passwords.env
+build/
+.gradle/
+local.properties
+.env
+.env.*
+*.pem
+*.key

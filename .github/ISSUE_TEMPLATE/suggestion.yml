@@ -1,0 +1,14 @@
+name: Suggestion
+description: An idea for this repo or the Kagane extension
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why would it help?

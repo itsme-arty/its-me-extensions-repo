@@ -1,0 +1,60 @@
+name: Kagane problem
+description: Chapters, pages or search don't work in Kagane from this repo
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening an issue, please try the [troubleshooting steps](https://github.com/itsme-arty/its-me-extensions-repo#troubleshooting) in the README.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: The exact error message helps most, for example "Cloudflare check: open WebView once, then refresh".
+    validations:
+      required: true
+  - type: input
+    id: title
+    attributes:
+      label: Title link
+      description: The kagane.org link of the title, if it's about one title.
+  - type: dropdown
+    id: app
+    attributes:
+      label: App
+      options:
+        - Mihon
+        - Suwayomi
+        - Other Mihon fork
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      placeholder: "0.19.x"
+  - type: input
+    id: ext-version
+    attributes:
+      label: Kagane extension version
+      placeholder: "1.6.34"
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      multiple: true
+      options:
+        - Wi-Fi
+        - Mobile data
+        - VPN on
+        - Private DNS / ad blocker on
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: What I tried
+      options:
+        - label: Opened WebView once, waited for the page to load, went back and refreshed
+        - label: Tried Wi-Fi and mobile data, with VPN off
+        - label: Reinstalled Kagane from this repo

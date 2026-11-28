@@ -1,0 +1,602 @@
+diff --git a/src/all/kagane/build.gradle.kts b/src/all/kagane/build.gradle.kts
+index 5d12a162..455c2a23 100644
+--- a/src/all/kagane/build.gradle.kts
++++ b/src/all/kagane/build.gradle.kts
+@@ -6,7 +6,7 @@ plugins {
+ 
+ keiyoushi {
+     name = "Kagane"
+-    versionCode = 33
++    versionCode = 34
+     contentWarning = ContentWarning.MIXED
+     libVersion = "1.6"
+ 
+@@ -21,3 +21,26 @@ keiyoushi {
+         path("/series/..*")
+     }
+ }
++
++android {
++    sourceSets {
++        named("test") {
++            kotlin.directories.add("test")
++        }
++    }
++
++    testOptions {
++        unitTests.isReturnDefaultValues = true
++    }
++}
++
++dependencies {
++    testImplementation(libs.bundles.common)
++    testImplementation(libs.tachiyomi.lib.v16)
++    testImplementation(libs.junit)
++}
++
++// The @Source processor only applies to the extension itself, not to its unit tests
++tasks.matching { it.name.startsWith("ksp") && it.name.endsWith("UnitTestKotlin") }.configureEach {
++    enabled = false
++}
+diff --git a/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Dto.kt b/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Dto.kt
+index f11c305f..113c966d 100644
+--- a/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Dto.kt
++++ b/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Dto.kt
+@@ -2,11 +2,14 @@ package eu.kanade.tachiyomi.extension.all.kagane
+ 
+ import eu.kanade.tachiyomi.source.model.SChapter
+ import eu.kanade.tachiyomi.source.model.SManga
+-import keiyoushi.utils.parseAs
+ import keiyoushi.utils.tryParse
+ import kotlinx.serialization.SerialName
+ import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonArray
+ import kotlinx.serialization.json.JsonElement
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.contentOrNull
++import kotlinx.serialization.json.intOrNull
+ import org.jsoup.Jsoup
+ import java.util.Locale
+ import kotlin.time.Instant
+@@ -244,28 +247,44 @@ class DetailsDto(
+     }
+ }
+ 
++internal const val API_CHANGED_MESSAGE = "Kagane changed its API, update the extension"
++
++class KaganeApiChangedException(detail: String) : Exception("$API_CHANGED_MESSAGE ($detail)")
++
++private val SOURCE_CHAPTER_NUMBER_FORMATS = setOf(
++    "Dark Horse Comics",
++    "Flame Comics",
++    "MangaDex",
++    "Square Enix Manga",
++)
++
++internal fun usesSourceChapterNumber(format: String?) = format in SOURCE_CHAPTER_NUMBER_FORMATS
++
+ @Serializable
+ class BookIndexDto(
+     private val count: Int,
+     private val fields: List<String>,
+-    private val groups: List<ChapterDto.Group>,
++    private val groups: List<ChapterDto.Group> = emptyList(),
+     private val books: List<List<JsonElement>>,
+ ) {
+     fun toBooks(): List<ChapterDto.Book> {
+-        check(books.size == count) { "Incomplete Kagane chapter index" }
++        if (books.size != count) throw KaganeApiChangedException("index has ${books.size} of $count chapters")
++        if (books.isNotEmpty() && "book_id" !in fields) throw KaganeApiChangedException("no book_id column")
+         // The compact index declares its column order in fields.
+         return books.map { row ->
+             val values = fields.zip(row).toMap()
++            fun str(key: String) = (values[key] as? JsonPrimitive)?.contentOrNull
+             ChapterDto.Book(
+-                id = values.getValue("book_id").parseAs<String>(),
+-                title = values.getValue("title").parseAs<String>(),
+-                createdAt = values.getValue("released_at").parseAs<Long?>()
++                id = str("book_id") ?: throw KaganeApiChangedException("chapter without id"),
++                title = str("title").orEmpty(),
++                createdAt = str("released_at")?.toLongOrNull()
+                     ?.let { Instant.fromEpochSeconds(it).toString() },
+-                pagesCount = values.getValue("page_count").parseAs<Int>(),
+-                number = values.getValue("sort_no").parseAs<Float>(),
+-                chapterNo = values.getValue("chapter_no").parseAs<String?>(),
+-                volumeNo = values.getValue("volume_no").parseAs<String?>(),
+-                groups = values.getValue("group_ix").parseAs<List<Int>>().map { groups[it] },
++                pagesCount = str("page_count")?.toIntOrNull() ?: 0,
++                number = str("sort_no")?.toFloatOrNull() ?: -1f,
++                chapterNo = str("chapter_no"),
++                volumeNo = str("volume_no"),
++                groups = (values["group_ix"] as? JsonArray).orEmpty()
++                    .mapNotNull { (it as? JsonPrimitive)?.intOrNull?.let(groups::getOrNull) },
+             )
+         }
+     }
+diff --git a/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Filters.kt b/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Filters.kt
+index 458b4f96..f4b7b3f0 100644
+--- a/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Filters.kt
++++ b/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Filters.kt
+@@ -34,7 +34,7 @@ internal class SortFilter(
+ 
+     fun toUriPart(): String {
+         val base = selected.value
+-        val order = if (state?.ascending == true) ",asc" else ",desc"
++        val order = if (state?.ascending == true) "" else ",desc"
+         return if (base.isNotEmpty()) base + order else ""
+     }
+ }
+@@ -47,7 +47,8 @@ private fun getSortFilter() = listOf(
+     SelectFilterOption("Popular (Week)", "avg_views_week"),
+     SelectFilterOption("Popular (Month)", "avg_views_month"),
+     SelectFilterOption("Latest", "updated_at"),
+-    SelectFilterOption("Books count", "current_books"),
++    SelectFilterOption("By Name", "series_name"),
++    SelectFilterOption("Books count", "books_count"),
+     SelectFilterOption("Created at", "created_at"),
+ )
+ 
+@@ -56,39 +57,16 @@ internal class SelectFilterOption(val name: String, val value: String)
+ internal class ContentRatingFilter(
+     defaultRatings: Set<String>,
+     ratings: List<FilterData> = CONTENT_RATINGS.map {
+-        FilterData(it, it.replaceFirstChar { c -> c.uppercase() })
++        FilterData(it.replaceFirstChar { c -> c.uppercase() }, it.replaceFirstChar { c -> c.uppercase() })
+     },
+-) : Filter.Group<MultiSelectOption>(
++) : JsonMultiSelectFilter(
+     "Content Rating",
++    "content_rating",
+     ratings.map {
+         MultiSelectOption(it.name, it.id).apply {
+-            state = defaultRatings.contains(it.id)
++            state = defaultRatings.contains(it.id.lowercase())
+         }
+     },
+-),
+-    JsonFilter {
+-    override fun addToJsonObject(
+-        builder: JsonObjectBuilder,
+-        key: String,
+-        matchAll: Boolean?,
+-    ) {
+-        val selected = state.filter { it.state }.map { it.id }
+-        if (selected.isEmpty()) return
+-        builder.putJsonArray("age_rating") {
+-            selected.map { AGE_RATINGS.getValue(it) }.distinct().forEach { add(it) }
+-        }
+-        if ("pornographic" !in selected) {
+-            builder.put("is_pornographic", false)
+-        }
+-    }
+-}
+-
+-// The site has no pornographic age rating; is_pornographic covers it.
+-private val AGE_RATINGS = mapOf(
+-    "safe" to "Safe",
+-    "suggestive" to "FifteenPlus",
+-    "erotica" to "EighteenPlus",
+-    "pornographic" to "EighteenPlus",
+ )
+ 
+ internal class GenresFilter(
+diff --git a/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Kagane.kt b/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Kagane.kt
+index 06c31efa..4248f5cc 100644
+--- a/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Kagane.kt
++++ b/src/all/kagane/src/eu/kanade/tachiyomi/extension/all/kagane/Kagane.kt
+@@ -1,5 +1,6 @@
+ package eu.kanade.tachiyomi.extension.all.kagane
+ 
++import android.webkit.WebSettings
+ import androidx.preference.ListPreference
+ import androidx.preference.MultiSelectListPreference
+ import androidx.preference.PreferenceScreen
+@@ -17,6 +18,7 @@ import keiyoushi.network.get
+ import keiyoushi.network.post
+ import keiyoushi.network.rateLimit
+ import keiyoushi.source.KeiSource
++import keiyoushi.utils.applicationContext
+ import keiyoushi.utils.firstInstanceOrNull
+ import keiyoushi.utils.getPreferences
+ import keiyoushi.utils.parseAs
+@@ -26,18 +28,23 @@ import keiyoushi.utils.toJsonRequestBody
+ import kotlinx.coroutines.async
+ import kotlinx.coroutines.coroutineScope
+ import kotlinx.coroutines.runBlocking
++import kotlinx.serialization.SerializationException
+ import kotlinx.serialization.json.JsonElement
+ import kotlinx.serialization.json.add
+ import kotlinx.serialization.json.buildJsonObject
+ import kotlinx.serialization.json.put
+ import kotlinx.serialization.json.putJsonArray
+ import kotlinx.serialization.json.putJsonObject
++import okhttp3.Headers
+ import okhttp3.HttpUrl
+ import okhttp3.HttpUrl.Companion.toHttpUrl
+ import okhttp3.Interceptor
+ import okhttp3.OkHttpClient
+ import okhttp3.Response
+ import okio.IOException
++import java.net.SocketTimeoutException
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.time.Duration.Companion.seconds
+ 
+ @Source
+ abstract class Kagane :
+@@ -45,18 +52,89 @@ abstract class Kagane :
+     ConfigurableSource {
+ 
+     private val kaganeLangs: List<String>
+-        get() = listOf(lang)
++        get() = if (lang == "zh") listOf("zh-Hans", "zh-Hant") else listOf(lang)
+ 
+     private val domain get() = baseUrl.removePrefix("https://")
+     private val apiUrl get() = "https://$domain/api/v2"
+ 
+     private val prefs = getPreferences()
+ 
++    private val siteHost get() = baseUrl.toHttpUrl().host
++
++    // Same User-Agent as the WebView that solves the Cloudflare check, so its cookie stays valid
++    private val webViewUserAgent: String? by lazy {
++        runCatching { WebSettings.getDefaultUserAgent(applicationContext) }.getOrNull()?.takeIf { it.isNotBlank() }
++    }
++
++    override fun Headers.Builder.configureHeaders() = apply {
++        webViewUserAgent?.let { set("User-Agent", it) }
++    }
++
+     override fun OkHttpClient.Builder.configureClient() = apply {
++        addInterceptor(::errorInterceptor)
++        addInterceptor(::retryInterceptor)
+         addInterceptor(::refreshTokenInterceptor)
+-        rateLimit(3)
++        rateLimit(permits = 2, period = 1.seconds, interval = 300.milliseconds) { it.host == siteHost }
++        rateLimit(permits = 4, period = 1.seconds) { it.host != siteHost }
++    }
++
++    private fun errorInterceptor(chain: Interceptor.Chain): Response {
++        val request = chain.request()
++        val response = try {
++            chain.proceed(request)
++        } catch (e: IOException) {
++            if (e.isCloudflareFailure()) throw IOException(CLOUDFLARE_MESSAGE, e)
++            throw e
++        }
++
++        val isSiteApi = request.url.host == siteHost && request.url.encodedPath.startsWith("/api/")
++        val isHtml = response.header("Content-Type").orEmpty().startsWith("text/html", ignoreCase = true)
++        when {
++            response.isCloudflareChallenge() && isSiteApi -> {
++                response.close()
++                throw IOException(CLOUDFLARE_MESSAGE)
++            }
++            response.code == 403 && isHtml && response.header("Server").equals("cloudflare", true) -> {
++                response.close()
++                if (isSiteApi) throw IOException(CLOUDFLARE_MESSAGE)
++                throw IOException("${request.url.host} is blocking this network, try Wi-Fi or mobile data with VPN off")
++            }
++            isSiteApi && response.isSuccessful && isHtml -> {
++                response.close()
++                throw IOException(API_CHANGED_MESSAGE)
++            }
++        }
++        return response
+     }
+ 
++    private fun retryInterceptor(chain: Interceptor.Chain): Response {
++        val request = chain.request()
++        var attempt = 0
++        while (true) {
++            val response = try {
++                chain.proceed(request)
++            } catch (e: SocketTimeoutException) {
++                if (attempt >= RETRY_DELAYS_MS.size || chain.call().isCanceled()) throw e
++                null
++            }
++            if (response != null) {
++                val retryable = response.code in RETRY_CODES && !response.isCloudflareChallenge()
++                if (!retryable || attempt >= RETRY_DELAYS_MS.size || chain.call().isCanceled()) return response
++                val retryAfterMs = response.header("Retry-After")?.toLongOrNull()?.times(1000)
++                response.close()
++                Thread.sleep((retryAfterMs ?: RETRY_DELAYS_MS[attempt]).coerceAtMost(MAX_RETRY_DELAY_MS))
++            } else {
++                Thread.sleep(RETRY_DELAYS_MS[attempt])
++            }
++            attempt++
++        }
++    }
++
++    private fun Response.isCloudflareChallenge() = header("cf-mitigated") == "challenge"
++
++    private fun Throwable.isCloudflareFailure(): Boolean = generateSequence(this) { it.cause }
++        .any { it.javaClass.simpleName.contains("Cloudflare") || it.message.orEmpty().contains("Cloudflare", ignoreCase = true) }
++
+     private fun refreshTokenInterceptor(chain: Interceptor.Chain): Response {
+         val request = chain.request()
+         val url = request.url
+@@ -76,11 +154,21 @@ abstract class Kagane :
+                 .build(),
+         )
+ 
++        // Leave Cloudflare checks to Mihon's Cloudflare handling; a new token can't fix them
++        if (response.isCloudflareChallenge()) return response
++
++        if (response.code == 403 && response.header("Content-Type").orEmpty().startsWith("text/html", ignoreCase = true)) {
++            return response
++        }
++
+         if (response.code == 401 || response.code == 403 || response.code == 507) {
+             response.close()
+             val challenge = runBlocking {
+                 runCatching { getChallengeResponse(chapterId) }
+-            }.getOrElse { throw IOException("Failed to retrieve token") }
++            }.getOrElse {
++                if (it.isCloudflareFailure()) throw IOException(CLOUDFLARE_MESSAGE, it)
++                throw IOException("Failed to retrieve token", it)
++            }
+ 
+             accessToken = challenge.accessToken
+             response = chain.proceed(
+@@ -225,7 +313,7 @@ abstract class Kagane :
+         }.build()
+ 
+         val response = client.post(url, body)
+-        val dto = response.parseAs<SearchDto>()
++        val dto = apiCall { response.parseAs<SearchDto>() }
+         val mangas = dto.content.map { it.toSManga(apiUrl, showSource, sources, cleanTitle) }
+         return MangasPage(mangas, hasNextPage = dto.hasNextPage())
+     }
+@@ -234,7 +322,7 @@ abstract class Kagane :
+ 
+     private suspend fun getMangaById(seriesId: String): DetailsDto {
+         val url = "$apiUrl/series/$seriesId"
+-        return client.get(url).parseAs<DetailsDto>()
++        return apiCall { client.get(url).parseAs<DetailsDto>() }
+     }
+ 
+     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+@@ -264,23 +352,28 @@ abstract class Kagane :
+         fetchChapters: Boolean,
+     ): SMangaUpdate {
+         val seriesId = manga.url
++        // Only ask for details when Mihon wants them; a chapter refresh is a single request
++        val dto = if (fetchDetails) getMangaById(seriesId) else null
+ 
+-        val updatedManga = if (fetchDetails) {
+-            val dto = getMangaById(seriesId)
++        val updatedManga = if (dto != null) {
+             parseMangaDetails(dto).apply {
+-                if (!dto.trackerId.isNullOrEmpty()) {
+-                    memo = buildJsonObject {
+-                        put("trackerId", dto.trackerId)
+-                    }
++                memo = buildJsonObject {
++                    dto.trackerId?.takeIf { it.isNotEmpty() }?.let { put("trackerId", it) }
++                    put("format", dto.format.orEmpty())
+                 }
+             }
+         } else {
+             manga
+         }
++
+         val updatedChapters = if (fetchChapters) {
+-            val index = client.get("$apiUrl/series/$seriesId/books/index?fields=List")
+-                .parseAs<BookIndexDto>()
+-            parseChapterList(index.toBooks(), updatedManga.genre?.substringBefore(", "), seriesId)
++            val books = apiCall {
++                client.get("$apiUrl/series/$seriesId/books/index?fields=List")
++                    .parseAs<BookIndexDto>()
++                    .toBooks()
++            }
++            if (books.isEmpty()) throw Exception(NO_CHAPTERS_MESSAGE)
++            parseChapterList(books, dto?.format ?: cachedFormat(updatedManga), seriesId)
+         } else {
+             chapters
+         }
+@@ -288,13 +381,20 @@ abstract class Kagane :
+         return SMangaUpdate(updatedManga, updatedChapters)
+     }
+ 
++    // Format saved by the last details refresh, else the first genre (details put the format there)
++    private fun cachedFormat(manga: SManga): String? = manga.memo["format"]?.string?.takeIf { it.isNotBlank() }
++        ?: manga.genre?.substringBefore(", ")?.takeIf { it.isNotBlank() }
++
++    private inline fun <T> apiCall(block: () -> T): T = try {
++        block()
++    } catch (e: SerializationException) {
++        throw Exception(API_CHANGED_MESSAGE, e)
++    } catch (e: KaganeApiChangedException) {
++        throw Exception(API_CHANGED_MESSAGE, e)
++    }
++
+     private fun parseChapterList(books: List<ChapterDto.Book>, format: String?, seriesId: String): List<SChapter> {
+-        val useSourceChapterNumber = format in setOf(
+-            "Dark Horse Comics",
+-            "Flame Comics",
+-            "MangaDex",
+-            "Square Enix Manga",
+-        )
++        val useSourceChapterNumber = usesSourceChapterNumber(format)
+ 
+         return books.sortedByDescending { it.number }.map { book ->
+             book.toSChapter(seriesId, useSourceChapterNumber, chapterTitleMode)
+@@ -351,12 +451,12 @@ abstract class Kagane :
+ 
+     private suspend fun getIntegrityToken(): String {
+         if (integrityExp < System.currentTimeMillis()) {
+-            client.get("$baseUrl/").close()
+-
+-            val res = client.post(
+-                "$baseUrl/api/integrity",
+-                "".toJsonRequestBody(),
+-            ).parseAs<IntegrityDto>()
++            val res = apiCall {
++                client.post(
++                    "$baseUrl/api/integrity",
++                    "".toJsonRequestBody(),
++                ).parseAs<IntegrityDto>()
++            }
+             integrityToken = res.token
+             integrityExp = res.exp * 1000
+         }
+@@ -375,9 +475,7 @@ abstract class Kagane :
+ 
+         val headers = headers.newBuilder().add("x-integrity-token", integrityToken).build()
+ 
+-        val response = client.post(challengeUrl.toString(), headers, challengeBody)
+-
+-        return response.parseAs<ChallengeDto>()
++        return apiCall { client.post(challengeUrl.toString(), headers, challengeBody).parseAs<ChallengeDto>() }
+     }
+ 
+     // ============================ Preferences =============================
+@@ -498,6 +596,12 @@ abstract class Kagane :
+     // ============================= Utilities ==============================
+ 
+     companion object {
++        private const val CLOUDFLARE_MESSAGE = "Cloudflare check: open WebView once, then refresh"
++        private const val NO_CHAPTERS_MESSAGE = "This title has no chapters on Kagane"
++        private val RETRY_CODES = setOf(429, 500, 502, 503, 504)
++        private val RETRY_DELAYS_MS = longArrayOf(2_000, 5_000)
++        private const val MAX_RETRY_DELAY_MS = 10_000L
++
+         private const val CONTENT_RATING = "pref_content_rating"
+         private const val CONTENT_RATING_DEFAULT = "pornographic"
+         internal val CONTENT_RATINGS = arrayOf(
+diff --git a/src/all/kagane/test/eu/kanade/tachiyomi/extension/all/kagane/BookIndexParserTest.kt b/src/all/kagane/test/eu/kanade/tachiyomi/extension/all/kagane/BookIndexParserTest.kt
+new file mode 100644
+index 00000000..2b36452f
+--- /dev/null
++++ b/src/all/kagane/test/eu/kanade/tachiyomi/extension/all/kagane/BookIndexParserTest.kt
+@@ -0,0 +1,130 @@
++package eu.kanade.tachiyomi.extension.all.kagane
++
++import kotlinx.serialization.SerializationException
++import kotlinx.serialization.json.Json
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class BookIndexParserTest {
++
++    private val json = Json { ignoreUnknownKeys = true }
++
++    private fun parse(body: String) = json.decodeFromString<BookIndexDto>(body).toBooks()
++
++    @Test
++    fun `parses every row using the declared column order`() {
++        val books = parse(SAMPLE)
++
++        assertEquals(3, books.size)
++        val first = books[0]
++        assertEquals("0198a1b2-0000-7000-8000-000000000001", first.id)
++        assertEquals("Chapter 1", first.title)
++        assertEquals(24, first.pagesCount)
++        assertEquals(1f, first.number)
++        assertEquals("1", first.chapterNo)
++        assertEquals("1", first.volumeNo)
++        assertEquals(listOf("Team A"), first.groups.map { it.title })
++    }
++
++    @Test
++    fun `converts released_at seconds to an ISO date`() {
++        assertEquals("2024-01-01T00:00:00Z", parse(SAMPLE)[0].createdAt)
++    }
++
++    @Test
++    fun `handles numbers sent as strings and missing optional values`() {
++        val third = parse(SAMPLE)[2]
++        assertEquals(2.5f, third.number)
++        assertEquals("", third.title)
++        assertNull(third.volumeNo)
++        assertNull(third.createdAt)
++        assertEquals(0, third.pagesCount)
++    }
++
++    @Test
++    fun `maps several groups and skips unknown group indexes`() {
++        val second = parse(SAMPLE)[1]
++        assertEquals(listOf("Team A", "Team B"), second.groups.map { it.title })
++        assertTrue(parse(SAMPLE)[2].groups.isEmpty())
++    }
++
++    @Test
++    fun `works when Kagane reorders the columns`() {
++        val body = """
++            {"count":1,"fields":["sort_no","title","book_id"],"groups":[],
++             "books":[[7,"Chapter 7","id-7"]]}
++        """
++        val book = parse(body).single()
++        assertEquals("id-7", book.id)
++        assertEquals("Chapter 7", book.title)
++        assertEquals(7f, book.number)
++    }
++
++    @Test
++    fun `ignores new columns and fields`() {
++        val body = """
++            {"count":1,"fields":["book_id","title","new_column"],"groups":[],"extra":true,
++             "books":[["id-1","Ch 1",{"nested":1}]]}
++        """
++        assertEquals("id-1", parse(body).single().id)
++    }
++
++    @Test
++    fun `an empty index gives no chapters`() {
++        assertTrue(parse("""{"count":0,"fields":["book_id"],"groups":[],"books":[]}""").isEmpty())
++    }
++
++    @Test
++    fun `an incomplete index is reported as an API change`() {
++        val body = """{"count":2,"fields":["book_id"],"groups":[],"books":[["id-1"]]}"""
++        val error = assertThrows(KaganeApiChangedException::class.java) { parse(body) }
++        assertTrue(error.message!!.startsWith(API_CHANGED_MESSAGE))
++    }
++
++    @Test
++    fun `a missing book_id column is reported as an API change`() {
++        val body = """{"count":1,"fields":["id","title"],"groups":[],"books":[["x","y"]]}"""
++        assertThrows(KaganeApiChangedException::class.java) { parse(body) }
++    }
++
++    @Test
++    fun `a row without an id is reported as an API change`() {
++        val body = """{"count":1,"fields":["book_id","title"],"groups":[],"books":[[null,"y"]]}"""
++        assertThrows(KaganeApiChangedException::class.java) { parse(body) }
++    }
++
++    @Test
++    fun `the old details shape fails to parse`() {
++        assertThrows(SerializationException::class.java) {
++            parse("""{"series_books":[]}""")
++        }
++    }
++
++    @Test
++    fun `source chapter numbers are used only for known formats`() {
++        assertTrue(usesSourceChapterNumber("MangaDex"))
++        assertTrue(!usesSourceChapterNumber("Manga"))
++        assertTrue(!usesSourceChapterNumber(null))
++    }
++
++    companion object {
++        private val SAMPLE = """
++            {
++              "count": 3,
++              "fields": ["book_id", "title", "released_at", "page_count", "sort_no", "chapter_no", "volume_no", "group_ix"],
++              "groups": [
++                {"group_id": "g-1", "title": "Team A"},
++                {"group_id": "g-2", "title": "Team B"}
++              ],
++              "books": [
++                ["0198a1b2-0000-7000-8000-000000000001", "Chapter 1", 1704067200, 24, 1, "1", "1", [0]],
++                ["0198a1b2-0000-7000-8000-000000000002", "Chapter 2", 1704153600, 30, 2, "2", "1", [0, 1]],
++                ["0198a1b2-0000-7000-8000-000000000003", null, null, null, "2.5", "2.5", null, [5]]
++              ]
++            }
++        """.trimIndent()
++    }
++}

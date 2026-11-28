@@ -1,0 +1,119 @@
+name: Build and publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      replace_apk:
+        description: "Replace the published APK even if the version did not change"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+        with:
+          path: repo-src
+
+      - name: Read the pinned upstream commit
+        id: pin
+        run: echo "sha=$(tr -d '[:space:]' < repo-src/scripts/upstream-commit.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out keiyoushi/extensions-source at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: keiyoushi/extensions-source
+          ref: ${{ steps.pin.outputs.sha }}
+          path: upstream
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/src/*
+            /src/all/kagane/
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Android SDK 37 and build-tools 37.0.0
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
+          [ -e "$ANDROID_HOME/platforms/android-37" ] || ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+
+      - name: Put the It's Me Kagane source into the upstream checkout
+        run: |
+          rm -rf upstream/src/all/kagane
+          mkdir -p upstream/src/all
+          cp -r repo-src/src/all/kagane upstream/src/all/kagane
+
+      - name: Restore the signing key from GitHub Secrets
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then echo "::error::The SIGNING_KEY secret is missing"; exit 1; fi
+          echo "$SIGNING_KEY" | base64 -d > upstream/signingkey.jks
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and build Kagane
+        working-directory: upstream
+        env:
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew --no-daemon :src:all:kagane:testDebugUnitTest :src:all:kagane:assembleRelease
+
+      - name: Check the APK signature
+        id: cert
+        run: |
+          APK=$(ls upstream/src/all/kagane/build/outputs/apk/release/*.apk)
+          CERT=$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
+          EXPECTED=$(tr -d '[:space:]' < repo-src/scripts/signing-cert-sha256.txt)
+          if [ "$CERT" != "$EXPECTED" ]; then
+            echo "::error::APK is signed with $CERT but the repo expects $EXPECTED"
+            exit 1
+          fi
+          echo "sha256=$CERT" >> "$GITHUB_OUTPUT"
+
+      - name: Regenerate the repo index
+        working-directory: repo-src
+        run: |
+          pip install --quiet "protobuf>=7.35.1"
+          EXTRA=""
+          if [ "${{ inputs.replace_apk }}" = "true" ]; then EXTRA="--replace-apk"; fi
+          python scripts/make-repo.py ../upstream/src/all/kagane/build "${{ steps.cert.outputs.sha256 }}" $EXTRA
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: kagane-apk
+          path: upstream/src/all/kagane/build/outputs/apk/release/*.apk
+
+      - name: Commit the updated repo files
+        working-directory: repo-src
+        run: |
+          if [ -z "$(git status --porcelain repo)" ]; then
+            echo "Repo files are already up to date."
+            exit 0
+          fi
+          git config user.name "itsme-arty"
+          git config user.email "itsme-arty@users.noreply.github.com"
+          git add repo
+          git commit -m "Update repo index [skip ci]"
+          git push
